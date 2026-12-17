@@ -68,3 +68,7 @@ for t in scripts/tests/test_*.py; do python3 "$t"; done
 
 - 文档和注释以中文为主，部分代码注释保留英文原样。
 - 作品集版本没有沿用原仓库的 Git 历史（历史里有私人数据）。
+
+## 许可证
+
+[MIT](LICENSE)
