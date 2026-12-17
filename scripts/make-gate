@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Print a trigger script (JS) that runs one gate script and hands its verdict to the scheduler.
+
+usage: make-gate <gate-script> [args...] > gates/<name>.js
+"""
+import json, shlex, sys
+import os
+cmd = shlex.join([os.path.expanduser("~/.openclaw/scripts/") + sys.argv[1], *sys.argv[2:]])
+print(f"""const res = await exec({{ command: {json.dumps(cmd)}, timeoutSeconds: 25 }});
+const text = String(res?.aggregated ?? res?.stdout ?? res?.output ?? '').trim();
+const line = text.split('\\n').filter((l) => l.trim().startsWith('{{')).pop();
+if (!line) throw new Error('gate produced no verdict: ' + text.slice(-300));
+const verdict = JSON.parse(line);
+return {{ fire: Boolean(verdict.fire), message: verdict.message || '' }};""")

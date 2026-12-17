@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Commit and push changes to the shared memory repo.
+#   memory-commit <user|root|sameen|harold|reese|fusco|auto> "<一句话说明>" [--quiet]
+# Syncs workspace copies first, prints the diff summary, commits as the bot, pushes.
+set -euo pipefail
+SHARED=${OPENCLAW_HOME:-$HOME/.openclaw}/shared
+bot=${1:?usage: memory-commit <bot> "<说明>"}
+msg=${2:?usage: memory-commit <bot> "<说明>"}
+quiet=${3:-}
+case $bot in
+  user) name="" ;; root) name="Root" ;; sameen) name="Shaw" ;; harold) name="Harold" ;; reese) name="Reese" ;; fusco) name="Fusco" ;; auto) name="OpenClaw auto" ;;
+  *) echo "unknown bot: $bot (user|root|sameen|harold|reese|fusco|auto)" >&2; exit 2 ;;
+esac
+
+exec 9>"$SHARED/.git/memory-commit.lock"
+flock -w 60 9
+
+[[ $bot == auto ]] || "$SHARED/bin/sync-shared-files.sh" --no-commit
+cd "$SHARED"
+git add -A
+# Bot output is pushed automatically, so hold back any file that looks like it holds a secret.
+# sk- must not follow a letter/digit: URL slugs like "elon-musk-says-..." are not OpenAI keys (2026-11-06).
+secret='((^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[bp]-[A-Za-z0-9-]{10,}|[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY)'
+while IFS= read -r -d '' file; do
+  if git show ":$file" 2>/dev/null | grep -qIE "$secret"; then
+    git reset -q -- "$file"
+    echo "没有提交（疑似含密钥）：$file" >&2
+  fi
+done < <(git diff --cached --name-only --diff-filter=d -z)
+if git diff --cached --quiet; then
+  [[ $quiet == --quiet ]] || echo "没有需要提交的记忆改动。"
+  git push -q origin main 2>/dev/null || true   # retry any earlier failed push
+  exit 0
+fi
+files=$(git diff --cached --name-only | head -5 | tr '\n' ' ')
+[[ $bot == auto ]] && msg="$msg：$files"
+[[ $quiet == --quiet ]] || git diff --cached --stat
+# 用户本人沿用 git config 里的身份；bot 用自己的名字署名。
+if [[ $bot == user ]]; then ident=(); else ident=(-c user.name="$name (OpenClaw)" -c user.email="$bot@openclaw.local"); fi
+git "${ident[@]}" commit -q -m "$bot: $msg"
+if git push -q origin main 2>/dev/null; then
+  [[ $quiet == --quiet ]] || echo "已提交并推送：$bot: $msg"
+else
+  echo "已提交，推送失败（下次提交时会重试）：$bot: $msg" >&2
+fi

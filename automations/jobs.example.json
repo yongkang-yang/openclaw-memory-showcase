@@ -1,0 +1,48 @@
+[
+ {
+  "agentId": "root",
+  "name": "17:45 出门前提醒",
+  "schedule": {
+   "kind": "at",
+   "at": "2026-11-24T16:45:00.000Z"
+  },
+  "deleteAfterRun": true,
+  "sessionTarget": "isolated",
+  "payload": {
+   "kind": "script",
+   "script": "return \"🔔 **提醒** · `18:00`\\n> 该出门了。\";",
+   "timeoutSeconds": 300
+  },
+  "delivery": {
+   "channel": "telegram",
+   "accountId": "root",
+   "to": "<owner-chat-id>",
+   "mode": "announce"
+  }
+ },
+ {
+  "agentId": "harold",
+  "name": "research-template",
+  "schedule": {
+   "kind": "cron",
+   "expr": "15 9 * * *",
+   "tz": "UTC"
+  },
+  "sessionTarget": "isolated",
+  "trigger": {
+   "script": "const res = await exec({ command: \"/opt/openclaw/.openclaw/scripts/repo-commits-gate your-name/your-repo\", timeoutSeconds: 25 });\nconst text = String(res?.aggregated ?? res?.stdout ?? res?.output ?? '').trim();\nconst line = text.split('\\n').filter((l) => l.trim().startsWith('{')).pop();\nif (!line) throw new Error('gate produced no verdict: ' + text.slice(-300));\nconst verdict = JSON.parse(line);\nreturn { fire: Boolean(verdict.fire), message: verdict.message || '' };"
+  },
+  "payload": {
+   "kind": "agentTurn",
+   "message": "按 `~/.openclaw/shared/memory/04-定时任务手册.md` 第 2.10 节执行（先读这一节和第 0 节）。 下面是新提交：",
+   "timeoutSeconds": 1200
+  },
+  "delivery": {
+   "channel": "telegram",
+   "accountId": "harold",
+   "to": "<owner-chat-id>",
+   "mode": "announce"
+  },
+  "displayName": "研究模板仓库同步"
+ }
+]

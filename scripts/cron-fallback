@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""Replay failed isolated OpenClaw cron jobs via a backup model during Claude outages and
+restore recurring jobs auto-disabled during an outage once Claude recovers.
+
+    cron-fallback scan             定时检查、补跑并恢复任务
+    cron-fallback scan --dry-run   预览补跑和恢复
+    cron-fallback status           查看补跑和恢复记录（JSON）
+"""
+import argparse
+import fcntl
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from functools import cache
+from pathlib import Path
+
+import oc_common
+
+OPENCLAW = Path.home() / ".openclaw"
+MODEL = os.environ.get("CRON_FALLBACK_MODEL", "openai-api/gpt-6.1-terra")  # 备用模型，换成任何非 Claude 的提供商都行
+EXCLUDE = set()
+ACCOUNT_ERRORS = (
+    ("has no recorded inference account", "runtime codex would run"),
+    ("incompatible with its recorded inference account",),
+    ("was removed or signed out",),
+)
+CLAUDE_LIMIT_ERRORS = (
+    "hit your weekly limit", "hit your usage limit", "usage limit",
+    "rate limit", "rate_limit", "overloaded", "session limit", "5-hour limit",
+)
+PREFACE = (
+    "（系统说明：这是定时任务「{name}」的补跑。原定模型 Claude 因额度或授权问题没能运行，"
+    "本次由备用模型代跑。照常按下面的任务执行，规则不变；没有需要推送的内容就只回复 NO_REPLY。"
+    "若有推送，在消息最后另起一行写 `_（Claude 额度不足，本条由备用模型代跑）_`。）\n\n"
+)
+BUDGET_NOTICE = (
+    "⚠️ **Claude 额度用尽** · `cron-fallback`\n\n> 备用模型代跑已达上限，以下任务本轮没有补跑："
+)
+REENABLE_NOTICE = (
+    "♻️ **已自动恢复** · `{name}`\n\n"
+    "> **原因**：Claude 额度用尽期间连续失败 {errors} 次，被 OpenClaw 自动停用。\n"
+    "> **现在**：Claude 已恢复，任务已重新启用。\n\n"
+    "_cron-fallback 自动处理_"
+)
+ATTEMPT_RESULTS = {"running", "replayed", "silent", "failed"}
+SCAN_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError,
+               KeyError, TypeError, AttributeError)
+
+
+def state_path():
+    return Path(os.environ.get("CRON_FALLBACK_STATE",
+                               OPENCLAW / "shared/state/cron-fallback.json")).expanduser()
+
+
+def load_state(path):
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        state = {"runs": {}, "notices": {}}
+    if not isinstance(state, dict) or any(
+        not isinstance(state.get(key), dict) for key in ("runs", "notices")
+    ):
+        raise ValueError("补跑状态格式错误")
+    for key in ("reenabled", "reenable_history", "reenable_seen"):
+        if not isinstance(state.setdefault(key, {}), dict):
+            raise ValueError("恢复状态格式错误")
+    return state
+
+
+def save_state(path, state):
+    handle = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", delete=False)
+    temp = Path(handle.name)
+    try:
+        with handle:
+            json.dump(state, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def local_day(at):
+    return at.astimezone().date().isoformat()
+
+
+def prune_state(state, at):
+    cutoff = at - timedelta(days=7)
+    runs, notices = state["runs"], state["notices"]
+    entries = [run_id for run_id, run in runs.items()
+               if datetime.fromisoformat(run["at"]) < cutoff]
+    old_notices = [day for day, sent_at in notices.items()
+                   if datetime.fromisoformat(sent_at) < cutoff]
+    for run_id in entries:
+        del runs[run_id]
+    for day in old_notices:
+        del notices[day]
+    reenabled, history, seen = state["reenabled"], state["reenable_history"], state["reenable_seen"]
+    pruned_reenables = False
+    for job_id in reenabled.keys() | history.keys():
+        records = history.get(job_id, [])
+        if job_id in reenabled:
+            records = [*records, reenabled[job_id]]
+        recent = []
+        for record in records:
+            if datetime.fromisoformat(record["at"]) >= cutoff:
+                recent.append(record)
+            else:
+                # Keep only the disable timestamp for deduplication after pruning the record.
+                seen.setdefault(job_id, []).append(record["autoDisabledAtMs"])
+        if len(recent) < len(records):
+            pruned_reenables = True
+            history.pop(job_id, None)
+            if recent:
+                reenabled[job_id] = recent.pop()
+            else:
+                reenabled.pop(job_id, None)
+            if recent:
+                history[job_id] = recent
+    return bool(entries or old_notices or pruned_reenables)
+
+
+def is_claude(entry):
+    return ((entry.get("provider") or "").casefold() == "anthropic"
+            or (entry.get("model") or "").casefold().startswith("claude"))
+
+
+def eligible_reason(entry):
+    error = (entry.get("error") or "").casefold()
+    for phrases in ACCOUNT_ERRORS:
+        if all(phrase in error for phrase in phrases):
+            return " + ".join(phrases)
+    if is_claude(entry):
+        return next((phrase for phrase in CLAUDE_LIMIT_ERRORS if phrase in error), None)
+    return None
+
+
+def agent_for(entry, job):
+    key = (entry.get("sessionKey") or "").split(":", 3)
+    if len(key) == 4 and key[0] == "agent" and key[1] and key[2] == "cron":
+        return key[1]
+    return job.get("agentId")
+
+
+def read_prompt(agent_id, session_id):
+    if not agent_id or not session_id:
+        return None
+    db = OPENCLAW / "agents" / agent_id / "agent/openclaw-agent.sqlite"
+    try:
+        db.stat()
+    except FileNotFoundError:
+        return None
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=10)) as conn:
+        row = conn.execute(
+            """SELECT event_json, event_zstd FROM transcript_events
+               WHERE session_id = ? AND message_role = 'user'
+               ORDER BY seq LIMIT 1""",
+            (session_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    event_json, compressed = row
+    if event_json is None and compressed:
+        result = subprocess.run(["zstd", "-d", "-c"], input=compressed, capture_output=True,
+                                check=True, timeout=10)
+        event_json = result.stdout
+    if event_json is None:
+        return None
+    event = json.loads(event_json)
+    message = event.get("message") or {}
+    if event.get("type") != "message" or message.get("role") != "user":
+        return None
+    content = message.get("content")
+    if isinstance(content, list):
+        return "\n".join(part["text"] for part in content
+                         if isinstance(part, dict) and part.get("type") == "text"
+                         and isinstance(part.get("text"), str))
+    return content if isinstance(content, str) else None
+
+
+def budget_reason(runs, job_id, at):
+    hour = day = job_window = 0
+    today = local_day(at)
+    for run in runs.values():
+        if run["result"] not in ATTEMPT_RESULTS:
+            continue
+        started = datetime.fromisoformat(run["at"])
+        age = at - started
+        hour += timedelta(0) <= age < timedelta(hours=1)
+        day += local_day(started) == today
+        job_window += run["jobId"] == job_id and timedelta(0) <= age < timedelta(hours=6)
+    if hour >= 6:
+        return "每小时补跑已达 6 次"
+    if day >= 30:
+        return "今日补跑已达 30 次"
+    if job_window >= 2:
+        return "此任务 6 小时内已补跑 2 次"
+    return None
+
+
+def openclaw(args, timeout=60):
+    result = subprocess.run(["openclaw", *args], capture_output=True, text=True,
+                            encoding="utf-8", timeout=timeout)
+    if result.returncode:
+        raise RuntimeError(f"OpenClaw 退出码 {result.returncode}：{result.stderr.strip()[-300:]}")
+    return result.stdout
+
+
+def openclaw_json(args, timeout=60):
+    stdout = openclaw(args, timeout)
+    start = stdout.find("{")
+    if start < 0:
+        raise RuntimeError("OpenClaw 输出中没有 JSON")
+    data = json.loads(stdout[start:])
+    if not isinstance(data, dict):
+        raise ValueError("OpenClaw JSON 格式错误")
+    return data
+
+
+def replay(entry, job, name, agent_id, prompt):
+    timeout = job["payload"].get("timeoutSeconds") or 600
+    session_key = f"agent:{agent_id}:cron-fallback:{entry['jobId']}:{entry['runAtMs']}"
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="") as handle:
+        handle.write(PREFACE.format(name=name) + prompt)
+        handle.flush()
+        response = openclaw_json([
+            "agent", "--agent", agent_id, "--session-key", session_key,
+            "--model", MODEL, "--message-file", handle.name,
+            "--timeout", str(timeout), "--json",
+        ], timeout=timeout + 120)
+    if response.get("status") != "ok":
+        raise RuntimeError(f"备用模型补跑状态：{response.get('status')}")
+    payloads = (response.get("result") or {}).get("payloads") or []
+    text = "\n\n".join(payload.get("text") or "" for payload in payloads).strip()
+    if not text or text == "NO_REPLY":
+        return "silent", "无需推送"
+    delivery = job.get("delivery") or {}
+    if delivery.get("mode") == "announce" and delivery.get("channel") == "telegram":
+        account = delivery.get("accountId") or agent_id
+        media = [payload["mediaUrl"] for payload in payloads if payload.get("mediaUrl")]
+        if media:
+            oc_common.send(account, text, media=media)
+        else:
+            oc_common.send(account, text)
+        return "replayed", "已推送"
+    return "replayed", "未配置 Telegram 推送"
+
+
+def replay_entries(path, state, entries, started, dry_run):
+    runs = state["runs"]
+    skipped_jobs = []
+    exit_code = 0
+    for entry in entries:
+        run_id = entry.get("runId")
+        job_id = entry.get("jobId")
+        if entry.get("status") != "error" or not run_id or not job_id or run_id in runs:
+            continue
+        ts = entry.get("ts")
+        if not isinstance(ts, (int, float)) or not (
+            (started - timedelta(hours=3)).timestamp() <= ts / 1000 <= started.timestamp()
+        ):
+            continue
+        reason = eligible_reason(entry)
+        if not reason:
+            continue
+        name = entry.get("jobName") or job_id
+        try:
+            job = openclaw_json(["automations", "get", job_id])
+            name = job.get("name") or name
+            if (job.get("payload") or {}).get("kind") != "agentTurn" or (
+                job.get("sessionTarget") != "isolated" or name in EXCLUDE
+            ):
+                continue
+            agent_id = agent_for(entry, job)
+            prompt = read_prompt(agent_id, entry.get("sessionId"))
+            if not prompt and not job.get("trigger") and job["payload"].get("message"):
+                # Refused before the model started (no transcript). Without a trigger script the job
+                # message is the whole prompt; gated jobs append gate output we cannot rebuild.
+                prompt = f"[cron:{job_id} {name}] {job['payload']['message']}"
+            at = now()
+            record = {"job": name, "jobId": job_id, "at": at.isoformat()}
+            if not prompt:
+                runs[run_id] = dict(record, result="failed-no-prompt", detail="找不到原始提示词")
+                if dry_run:
+                    print(f"无法补跑 {name}（{run_id}），原因：{reason}，提示词长度：0")
+                else:
+                    save_state(path, state)
+                    print(f"跳过 {name}（{run_id}），找不到原始提示词")
+                continue
+
+            limit = budget_reason(runs, job_id, at)
+            if limit:
+                runs[run_id] = dict(record, result="skipped-budget", detail=limit)
+                if dry_run:
+                    print(f"将跳过 {name}（{run_id}），原因：{reason}，提示词长度：{len(prompt)}，{limit}")
+                else:
+                    save_state(path, state)
+                    skipped_jobs.append(name)
+                    print(f"跳过 {name}（{run_id}），{limit}")
+                continue
+
+            run_time = datetime.fromtimestamp(entry["runAtMs"] / 1000).strftime("%Y-%m-%d %H:%M")
+            runs[run_id] = dict(record, result="running", detail=reason)
+            if dry_run:
+                print(f"将补跑 {name}（{run_id}），原因：{reason}，提示词长度：{len(prompt)}")
+                continue
+
+            save_state(path, state)
+            try:
+                result, detail = replay(entry, job, name, agent_id, prompt)
+            except SCAN_ERRORS as err:
+                runs[run_id].update(result="failed", detail=str(err))
+                save_state(path, state)
+                raise
+            runs[run_id].update(result=result, detail=detail)
+            save_state(path, state)
+            print(f"已用 {MODEL.split('/')[-1]} 补跑 {name}（原运行于 {run_time}），{detail}")
+        except SCAN_ERRORS as err:
+            print(f"cron-fallback：{name}（{run_id}）处理失败：{err}", file=sys.stderr)
+            exit_code = 1
+
+    if skipped_jobs:
+        at = now()
+        day = local_day(at)
+        if day not in state["notices"]:
+            state["notices"][day] = at.isoformat()
+            save_state(path, state)
+            oc_common.send("root", BUDGET_NOTICE + "、".join(dict.fromkeys(skipped_jobs)))
+    return exit_code
+
+
+def claude_limit_times(path):
+    try:
+        log = path.open("rb")
+    except FileNotFoundError:
+        return
+    with log:
+        for line in log:
+            try:
+                event = json.loads(line)
+                message = event["1"]
+                if not isinstance(message, str) or not message.startswith(
+                    "cli terminal failure: provider=claude-cli"
+                ) or not any(phrase in message.casefold()
+                             for phrase in (*CLAUDE_LIMIT_ERRORS, "weekly limit")):
+                    continue
+                at = datetime.fromisoformat(event["_meta"]["date"].replace("Z", "+00:00"))
+                if at.tzinfo is not None:
+                    yield at.timestamp() * 1000
+            except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                continue
+
+
+def reenable_jobs(path, state, entries, dry_run):
+    jobs = openclaw_json(["automations", "list", "--all", "--json"])["jobs"]
+    latest_ok = max((entry["ts"] for entry in entries if entry.get("status") == "ok"
+                     and is_claude(entry) and isinstance(entry.get("ts"), (int, float))),
+                    default=None)
+    if latest_ok is None:
+        return 0
+    log_dir = Path(os.environ.get("OPENCLAW_LOG_DIR", f"/tmp/openclaw-{os.getuid()}"))
+    today = local_day(now())
+
+    @cache
+    def limit_times(day):
+        return tuple(claude_limit_times(log_dir / f"openclaw-{day}.log"))
+
+    reenabled, history = state["reenabled"], state["reenable_history"]
+    exit_code = 0
+    for job in jobs:
+        name = "未知任务"
+        try:
+            if job.get("enabled") is not False or (job.get("schedule") or {}).get("kind") not in (
+                "cron", "every"
+            ) or (job.get("payload") or {}).get("kind") != "agentTurn":
+                continue
+            job_state = job.get("state") or {}
+            disabled = job_state.get("autoDisabled") or {}
+            if disabled.get("reason") != "consecutive-failures":
+                continue
+            at_ms = disabled["atMs"]
+            if latest_ok <= at_ms:
+                continue
+            job_id = job["id"]
+            name = job.get("name") or job_id
+            previous = reenabled.get(job_id)
+            records = history.get(job_id, [])
+            if previous is not None:
+                records = [*records, previous]
+            if (len(records) >= 3 or at_ms in state["reenable_seen"].get(job_id, [])
+                    or any(record["autoDisabledAtMs"] == at_ms for record in records)):
+                continue
+
+            disabled_at = datetime.fromtimestamp(at_ms / 1000, timezone.utc)
+            if not eligible_reason({"error": job_state.get("lastError"), "provider": "anthropic"}):
+                dates = {local_day(disabled_at + timedelta(seconds=offset)) for offset in (-180, 0, 5)}
+                if not any(at_ms - 180_000 <= ts <= at_ms + 5_000
+                           for day in sorted(dates) for ts in limit_times(day)):
+                    continue
+            if max(limit_times(today), default=float("-inf")) >= latest_ok:
+                continue
+
+            local_time = disabled_at.astimezone().strftime("%Y-%m-%d %H:%M")
+            if dry_run:
+                print(f"将重新启用 {name}（停用于 {local_time}）")
+                continue
+            notice = REENABLE_NOTICE.format(name=name, errors=disabled["consecutiveErrors"])
+            openclaw(["automations", "enable", job_id])
+            if records:
+                history[job_id] = records
+            reenabled[job_id] = {"job": name, "at": now().isoformat(), "autoDisabledAtMs": at_ms}
+            save_state(path, state)
+            print(f"已重新启用 {name}（停用于 {local_time}）")
+            oc_common.send("root", notice)
+        except SCAN_ERRORS as err:
+            print(f"cron-fallback：{name} 恢复失败：{err}", file=sys.stderr)
+            exit_code = 1
+    return exit_code
+
+
+def scan_entries(path, dry_run):
+    state = load_state(path)
+    started = now()
+    if prune_state(state, started) and not dry_run:
+        save_state(path, state)
+    entries = openclaw_json(["automations", "runs", "--all", "--limit", "200", "--json"])["entries"]
+    replay_exit = replay_entries(path, state, entries, started, dry_run)
+    reenable_exit = reenable_jobs(path, state, entries, dry_run)
+    return replay_exit or reenable_exit
+
+
+def scan(path, dry_run=False):
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    if dry_run:
+        try:
+            lock = lock_path.open("r")
+        except FileNotFoundError:
+            return scan_entries(path, dry_run)
+    else:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = lock_path.open("a")
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        return scan_entries(path, dry_run)
+
+
+def status(path):
+    state = load_state(path)
+    runs = sorted(state["runs"].items(),
+                  key=lambda item: datetime.fromisoformat(item[1]["at"]), reverse=True)
+    counts = Counter(run["result"] for _, run in runs)
+    recent = [dict(run, runId=run_id) for run_id, run in runs[:20]]
+    print(json.dumps({"counts": dict(counts), "recent": recent, "notices": state["notices"],
+                      "reenabled": state["reenabled"]},
+                     ensure_ascii=False, indent=2))
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Claude 定时任务的补跑和恢复工具")
+    commands = parser.add_subparsers(dest="command", required=True)
+    scan_parser = commands.add_parser("scan", help="检查失败的定时任务并补跑或恢复")
+    scan_parser.add_argument("--dry-run", action="store_true", help="预览补跑和恢复")
+    commands.add_parser("status", help="查看补跑和恢复记录")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "scan":
+            return scan(state_path(), args.dry_run)
+        return status(state_path())
+    except SCAN_ERRORS as err:
+        print(f"cron-fallback：{err}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

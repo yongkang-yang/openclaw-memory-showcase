@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""service-monitor: check the core services on the OpenClaw host every 5 minutes.
+
+Replaces the monitor that ran on a separate VPN host (retired 2026-11).
+A service alerts after FAIL_LIMIT failed checks in a row, again every REMIND_H
+hours while still down, and once more when it recovers. Alerts go through
+`agent-guard notify` (gateway first, Bot API via the credential vault when the gateway is down),
+so a dead gateway can still be reported.
+
+  service-monitor check            run all checks, alert as needed (timer)
+  service-monitor check --dry-run  run checks, print what would be sent
+  service-monitor status           print current state as JSON
+
+Limitation: it runs on the same machine, so it cannot report the whole server
+being down.
+"""
+import argparse
+import json
+import os
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOST = os.environ.get("SERVICE_MONITOR_HOST", "openclaw-host")
+FAIL_LIMIT = 2
+REMIND_H = 6
+STATE = Path(os.environ.get("SERVICE_MONITOR_STATE",
+                            Path.home() / ".local/state/service-monitor/state.json"))
+NOTIFIER = [str(Path.home() / ".openclaw/scripts/agent-guard"), "notify"]
+
+
+def http_ok(url, timeout=10):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout, context=ssl.create_default_context()) as r:
+            return r.status == 200, f"HTTP {r.status}"
+    except Exception as err:  # noqa: BLE001
+        return False, type(err).__name__ + ": " + str(err)[:120]
+
+
+def tcp_ok(host, port, timeout=5):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, "open"
+    except OSError as err:
+        return False, type(err).__name__ + ": " + str(err)[:120]
+
+
+CHECKS = [
+    ("vault", "HTTPS 访问 tailnet 上的 alive 端点",
+     lambda: http_ok(os.environ.get("VAULT_ALIVE_URL", "https://vault.example.ts.net/alive"))),
+    ("openclaw-gateway", "TCP 端口 18789",
+     lambda: tcp_ok("127.0.0.1", 18789)),
+    ("egress-proxy", "TCP 端口 443",
+     lambda: tcp_ok(os.environ.get("PROXY_HOST", "10.0.0.2"), 443)),
+]
+
+
+def load():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save(st):
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1))
+    tmp.replace(STATE)
+
+
+def hm(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%H:%M UTC")
+
+
+def dur(sec):
+    m = int(sec // 60)
+    return f"{m} 分钟" if m < 120 else f"{m // 60} 小时 {m % 60} 分钟"
+
+
+def step(st, results, now):
+    """Update state with this round's results; return (alerts, recoveries) as lists of lines."""
+    alerts, recoveries = [], []
+    for name, what, ok, detail in results:
+        s = st.setdefault(name, {"fails": 0})
+        if ok:
+            if s.get("alerted_at"):
+                recoveries.append(f"{name}：已恢复（故障约 {dur(now - s['first_fail'])}）。")
+            st[name] = {"fails": 0}
+            continue
+        s["fails"] = s.get("fails", 0) + 1
+        s.setdefault("first_fail", now)
+        s["detail"] = detail
+        due = s["fails"] >= FAIL_LIMIT and (
+            not s.get("alerted_at") or now - s["alerted_at"] >= REMIND_H * 3600)
+        if due:
+            again = "仍未恢复，" if s.get("alerted_at") else ""
+            alerts.append(f"{name}：{again}连续 {s['fails']} 次检查失败（{hm(now)}），检查项是 {what}。")
+            s["alerted_at"] = now
+    return alerts, recoveries
+
+
+def compose(alerts, recoveries):
+    msgs = []
+    if alerts:
+        msgs.append(f"系统告警 · {HOST} 监控 · {len(alerts)} 个服务故障\n\n" + "\n".join(alerts))
+    if recoveries:
+        msgs.append(f"系统恢复 · {HOST} 监控\n\n" + "\n".join(recoveries))
+    return msgs
+
+
+def send(text):
+    out = subprocess.run(NOTIFIER, input=text, capture_output=True, text=True, timeout=300)
+    return out.returncode == 0
+
+
+def cmd_check(args):
+    st = load()
+    now = time.time()
+    results = []
+    for name, what, fn in CHECKS:
+        ok, detail = fn()
+        results.append((name, what, ok, detail))
+        print(f"{name}: {'ok' if ok else 'FAIL'} ({detail})")
+    if args.dry_run:
+        alerts, recoveries = step(json.loads(json.dumps(st)), results, now)
+        for m in compose(alerts, recoveries):
+            print("--- would send:\n" + m)
+        return 0
+    alerts, recoveries = step(st, results, now)
+    sent_ok = all(send(m) for m in compose(alerts, recoveries))
+    if not sent_ok:  # retry next round
+        for name in st:
+            if st[name].get("alerted_at") == now:
+                del st[name]["alerted_at"]
+        print("notify failed", file=sys.stderr)
+    save(st)
+    return 0 if sent_ok else 1
+
+
+def cmd_status(_args):
+    print(json.dumps(load(), ensure_ascii=False, indent=1))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("check")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_check)
+    sub.add_parser("status").set_defaults(fn=cmd_status)
+    args = ap.parse_args()
+    sys.exit(args.fn(args) or 0)
+
+
+if __name__ == "__main__":
+    main()

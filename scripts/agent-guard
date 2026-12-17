@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""Keep the five OpenClaw agents available after gateway starts (user, 2026-11-13).
+
+On this 2-vCPU server a gateway start prepares five agent databases at once. When the main thread is
+too busy, a SQLite reclamation commit misses its fixed 5-second window and OpenClaw marks that agent
+"degraded": its sessions stay unavailable (the bot does not answer, its jobs fail) until the next
+start, and `openclaw health` still says ok. Which agents lose is random, so plain restarts are a dice
+roll. The repair that worked (2026-11-11, 2026-11-13): stop the gateway, back up the databases,
+`openclaw doctor --repair --yes` (it prepares the databases offline and starts the gateway), check.
+
+    agent-guard status          JSON: gateway uptime, each agent's sessions, agents down
+    agent-guard watch           timer openclaw-agent-guard (every 5 min): repair when an agent is down
+    agent-guard after-restart   weekly maintenance: wait for the agents after its restart, repair if
+                                needed (quietly; prints one Chinese line for the maintenance report)
+    agent-guard repair [--why TEXT]   repair now, by hand
+    agent-guard notify [--avoid a,b]  send stdin to the owner on Telegram: through the gateway, or
+                                straight to the Bot API (token from the credential vault) when the gateway is down
+
+Automatic repairs: at most one per 2 hours and 3 per 24 hours; beyond that the user is told once per
+gateway start. A gateway that stays stopped for 15 minutes is reported once (systemd restarts a
+crashed one by itself). The watch stays out of the way while the maintenance job or a doctor run is
+active.
+Backups go to ~/.openclaw/repair-backups/agent-db-<time>/ (backup-prune keeps the newest few).
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oc_common as c  # noqa: E402
+
+HOME = Path.home()
+OC = HOME / ".openclaw"
+SCRIPTS = Path(__file__).resolve().parent
+STATE_FILE = c.STATE_DIR / "agent-guard.json"
+LOCK_FILE = c.STATE_DIR / "agent-guard.lock"
+BACKUPS = OC / "repair-backups"
+LOG = OC / "logs" / "agent-guard.log"
+VAULT = Path(os.environ.get("OPENCLAW_VAULT_CLI", HOME / ".local" / "bin" / "credvault"))
+UNIT = "openclaw-gateway.service"
+MAINT_UNIT = "openclaw-maintenance.service"
+ACCOUNTS = ["root", "sameen", "reese", "harold", "fusco"]
+TOKEN_ENV = {"root": "TELEGRAM_ROOT_BOT_TOKEN", "sameen": "TELEGRAM_SHAW_BOT_TOKEN",
+             "reese": "TELEGRAM_REESE_BOT_TOKEN", "harold": "TELEGRAM_HAROLD_BOT_TOKEN",
+             "fusco": "TELEGRAM_FUSCO_BOT_TOKEN"}
+
+SETTLE_S = 5 * 60      # a start needs ~3.5 min to prepare the databases: judge only after this
+STUCK_S = 12 * 60      # an agent still without sessions this long after a start counts as down
+WAIT_S = 10 * 60       # after (re)starting, wait this long for every agent
+MIN_GAP_S = 2 * 3600   # automatic repairs: at most one per 2 hours ...
+DAY_MAX = 3            # ... and 3 per 24 hours
+DEGRADED = re.compile(r"agent database remains degraded agentId=([\w-]+)")
+
+
+def log(msg):
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write(f"{datetime.now(c.TZ).isoformat(timespec='seconds')} {msg}\n")
+
+
+def sh(argv, timeout=60):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=c.ENV)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, "", "timeout")
+
+
+def systemctl(*args, timeout=60):
+    return sh(["systemctl", "--user", *args], timeout=timeout)
+
+
+def unit_state(unit):
+    return systemctl("is-active", unit).stdout.strip()  # active | activating | inactive | failed ...
+
+
+def gateway_started_at():
+    """Epoch seconds when the running gateway started; None when it is not active."""
+    out = systemctl("show", UNIT, "-p", "ActiveState", "-p", "ActiveEnterTimestampMonotonic").stdout
+    vals = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    mono = int(vals.get("ActiveEnterTimestampMonotonic") or 0) / 1e6
+    if vals.get("ActiveState") != "active" or not mono:
+        return None
+    since_boot = float(Path("/proc/uptime").read_text().split()[0])
+    return time.time() - (since_boot - mono)
+
+
+def agents_now():
+    """{agent: {"sessions": n, "path": db}} from the gateway's health report; None if it does not answer."""
+    out = sh([str(c.BIN / "openclaw"), "gateway", "call", "health", "--json"], timeout=60)
+    text = out.stdout
+    if out.returncode or "{" not in text:
+        return None
+    try:
+        data = json.loads(text[text.find("{"):])
+    except ValueError:
+        return None
+    return {a.get("agentId"): {"sessions": (a.get("sessions") or {}).get("count") or 0,
+                               "path": (a.get("sessions") or {}).get("path")}
+            for a in data.get("agents") or [] if a.get("agentId")}
+
+
+def has_data(agent, path=None):
+    """An agent with an empty database legitimately has no sessions."""
+    db = Path(path) if path else OC / "agents" / agent / "agent" / "openclaw-agent.sqlite"
+    try:
+        return db.stat().st_size > 1_000_000
+    except OSError:
+        return False
+
+
+def degraded_logged(since):
+    """Agents the gateway reported degraded since `since` (epoch). Read only when some agent has no sessions."""
+    out = sh(["journalctl", "--user", "-u", UNIT, "--since", f"@{int(since)}", "--no-pager", "-o", "cat",
+              "--grep", "remains degraded"], timeout=120)
+    return set(DEGRADED.findall(out.stdout))
+
+
+def check():
+    started = gateway_started_at()
+    st = {"gateway": unit_state(UNIT), "started_at": started, "uptime_s": None,
+          "agents": {}, "down": [], "preparing": []}
+    if started is None:
+        return st
+    st["uptime_s"] = round(time.time() - started)
+    agents = agents_now()
+    if agents is None:
+        st["gateway"] = "not answering"
+        return st
+    st["agents"] = {a: v["sessions"] for a, v in agents.items()}
+    empty = [a for a, v in agents.items() if not v["sessions"] and has_data(a, v["path"])]
+    if empty:
+        logged = degraded_logged(started)
+        st["down"] = sorted(a for a in empty if a in logged or st["uptime_s"] >= STUCK_S)
+        st["preparing"] = sorted(a for a in empty if a not in st["down"])
+    return st
+
+
+def wait_agents(limit=WAIT_S):
+    """After a (re)start: until every agent is up (True), or each one is up or down (False), or timeout."""
+    deadline = time.time() + limit
+    while True:
+        st = check()
+        if st["agents"] and not st["down"] and not st["preparing"]:
+            return st, True
+        if (st["agents"] and st["down"] and not st["preparing"]) or time.time() > deadline:
+            st["down"] = sorted(set(st["down"]) | set(st["preparing"]))
+            return st, False
+        time.sleep(15)
+
+
+def try_lock():
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fh = LOCK_FILE.open("w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
+def doctor_running():
+    return sh(["pgrep", "-f", "openclaw[^ ]* doctor"]).returncode == 0
+
+
+def flat(obj, prefix=""):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            out.update(flat(v, f"{prefix}.{k}" if prefix else k))
+        return out
+    return {prefix: json.dumps(obj, sort_keys=True)}
+
+
+def changed_keys(before, after):
+    """Names (never values: the file holds secrets) of openclaw.json keys that differ."""
+    try:
+        a, b = flat(json.loads(Path(before).read_text())), flat(json.loads(Path(after).read_text()))
+    except (OSError, ValueError):
+        return ["(openclaw.json unreadable)"]
+    return sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+
+
+def backup(dest):
+    """Agent databases, the state database and openclaw.json, copied while the gateway is stopped."""
+    dest.mkdir(parents=True, mode=0o700)
+    for db in sorted((OC / "agents").glob("*/agent/openclaw-agent.sqlite")):
+        target = dest / "agents" / db.parent.parent.name
+        target.mkdir(parents=True, exist_ok=True)
+        for suffix in ("", "-wal", "-shm"):
+            f = db.with_name(db.name + suffix)
+            if f.exists():
+                shutil.copy2(f, target / f.name)
+    for suffix in ("", "-wal", "-shm"):
+        f = OC / "state" / f"openclaw.sqlite{suffix}"
+        if f.exists():
+            shutil.copy2(f, dest / f.name)
+    shutil.copy2(OC / "openclaw.json", dest / "openclaw.json")
+
+
+def backup_size():
+    files = list((OC / "agents").glob("*/agent/openclaw-agent.sqlite*")) + list((OC / "state").glob("openclaw.sqlite*"))
+    return sum(f.stat().st_size for f in files if f.is_file() and ".bak" not in f.name and "generation" not in f.name
+               and "lock" not in f.name)
+
+
+def run_doctor(logfile):
+    with open(logfile, "w") as fh:
+        try:
+            return subprocess.run([str(c.BIN / "openclaw"), "doctor", "--repair", "--yes"], stdin=subprocess.DEVNULL,
+                                  stdout=fh, stderr=subprocess.STDOUT, timeout=1500, env=c.ENV).returncode
+        except subprocess.TimeoutExpired:
+            return "timeout"
+
+
+def state():
+    return c.load(STATE_FILE, {}) or {}
+
+
+def record_repair(why, ok, down, backup_dir):
+    s = state()
+    s.setdefault("repairs", []).append({"at": datetime.now(c.TZ).isoformat(timespec="seconds"), "why": why,
+                                        "ok": ok, "still_down": down, "backup": str(backup_dir)})
+    s["repairs"] = s["repairs"][-20:]
+    c.save(STATE_FILE, s)
+
+
+def repair(why, quiet=False):
+    """Stop, back up, doctor, start, check (and restart once more if needed). Returns (ok, line)."""
+    lock = try_lock()
+    if lock is None:
+        return None, "另一个修复正在进行，这次没有动"
+    t0 = time.time()
+    before = check()
+    down = before["down"] or before["preparing"]
+    log(f"repair start: {why} (down: {down})")
+    free = shutil.disk_usage(HOME).free
+    need = backup_size() * 1.2 + 2 * 1024 ** 3
+    if free < need:
+        line = f"磁盘剩余 {free / 1024 ** 3:.1f} GB，不够先做备份（需要约 {need / 1024 ** 3:.1f} GB），没有自动修复"
+        log(line)
+        if not quiet:
+            notify(f"OpenClaw：{why}，但{line}。", avoid=down)
+        return False, line
+    if not quiet:
+        notify(f"OpenClaw 自动修复开始：{why}。接下来约 10–15 分钟五个 bot 都会离线，修好后再告诉你。", avoid=down)
+    systemctl("stop", UNIT, timeout=400)
+    if unit_state(UNIT) == "active":
+        line = "网关停不下来，没有修复"
+        log(line)
+        return False, line
+    dest = BACKUPS / f"agent-db-{datetime.now(c.TZ):%Y%m%d-%H%M%S}"
+    try:
+        backup(dest)
+    except OSError as err:
+        systemctl("start", UNIT, timeout=120)
+        line = f"备份失败（{err}），没有修复，网关已重新启动"
+        log(line)
+        return False, line
+    rc = run_doctor(dest / "doctor.log")
+    changed = changed_keys(dest / "openclaw.json", OC / "openclaw.json")
+    if unit_state(UNIT) != "active":  # doctor normally starts the gateway itself
+        systemctl("start", UNIT, timeout=120)
+    st, ok = wait_agents()
+    if not ok:
+        log(f"after doctor still down: {st['down']}; one more restart")
+        systemctl("restart", UNIT, timeout=400)
+        st, ok = wait_agents()
+    mins = round((time.time() - t0) / 60)
+    record_repair(why, ok, st["down"], dest)
+    prune = SCRIPTS / "backup-prune"
+    if prune.exists():
+        sh([str(prune), "--only", "agent-db"], timeout=300)
+    note = f"\n注意：doctor 改了 openclaw.json 的这些键：{', '.join(changed)}" if changed else ""
+    if ok:
+        line = f"自动修复后 {len(st['agents'])} 个 agent 都可用（用时约 {mins} 分钟，备份 {dest.relative_to(HOME)}）"
+        text = f"OpenClaw 自动修复完成：{why}，现在 {len(st['agents'])} 个 agent 都可用（用时约 {mins} 分钟）。{note}"
+    else:
+        line = f"自动修复后 {'、'.join(st['down']) or '部分 agent'} 仍不可用（doctor exit {rc}）"
+        text = (f"OpenClaw 自动修复没有成功：{'、'.join(st['down']) or '部分 agent'} 仍不可用（doctor exit {rc}）。"
+                f"数据库备份在 ~/{dest.relative_to(HOME)}，需要人工处理（可以让 Claude 看）。{note}")
+    log(f"repair end ok={ok}: {line}")
+    if not quiet:
+        notify(text, avoid=st["down"])
+    return ok, line + (f"；openclaw.json 改动：{', '.join(changed)}" if changed else "")
+
+
+def direct_send(account, text):
+    """Bot API call with the bot token from the credential vault (the gateway is down or would not send)."""
+    if not VAULT.exists():
+        return False
+    out = subprocess.run([str(VAULT), "run", os.environ.get("OPENCLAW_VAULT_PROFILE", "telegram-bots"), "--no-sync", "--", sys.executable, str(Path(__file__).resolve()),
+                          "_direct", account], input=text, capture_output=True, text=True, timeout=90)
+    if out.returncode:
+        log(f"direct send via {account} failed: {out.stderr.strip()[-200:]}")
+    return out.returncode == 0
+
+
+def notify(text, avoid=()):
+    order = [a for a in ACCOUNTS if a not in avoid] + [a for a in ACCOUNTS if a in avoid]
+    if unit_state(UNIT) == "active":
+        for account in order[:2]:
+            try:
+                c.send(account, text)
+                return True
+            except Exception as err:  # noqa: BLE001 - fall through to the next way
+                log(f"gateway send via {account} failed: {str(err)[:200]}")
+    for account in order[:2]:
+        if direct_send(account, text):
+            return True
+    log("could not notify: " + text[:120])
+    return False
+
+
+def cmd_direct(args):
+    token = os.environ.get(TOKEN_ENV.get(args.account, ""))
+    if not token:
+        print("no token for " + args.account, file=sys.stderr)
+        return 2
+    probe = getattr(args, "probe", False)
+    if probe:  # getMe: proves token and network without messaging anyone
+        url, data = f"https://api.telegram.org/bot{token}/getMe", None
+    else:
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        data = urllib.parse.urlencode({"chat_id": c.OWNER_CHAT, "text": sys.stdin.read()}).encode()
+    try:
+        with urllib.request.urlopen(url, data=data, timeout=30) as resp:
+            reply = json.load(resp)
+    except Exception as err:  # noqa: BLE001 - never print the URL: it holds the token
+        print(type(err).__name__, file=sys.stderr)
+        return 1
+    if probe and reply.get("ok"):
+        print("ok @" + str((reply.get("result") or {}).get("username")))
+    return 0 if reply.get("ok") else 1
+
+
+def summary_line(st):
+    if st["started_at"] is None:
+        return f"网关没有运行（{st['gateway']}）"
+    if not st["agents"]:
+        return "网关没有回应，没法检查 agent"
+    n = len(st["agents"])
+    if st["down"]:
+        return f"{n - len(st['down'])}/{n} 个 agent 可用，不可用：{'、'.join(st['down'])}"
+    if st["preparing"]:
+        return f"{n - len(st['preparing'])}/{n} 个 agent 可用，还在准备：{'、'.join(st['preparing'])}"
+    return f"{n} 个 agent 都可用"
+
+
+def cmd_status(args):
+    st = check()
+    if args.line:
+        print(summary_line(st))
+        return 0
+    s = state()
+    st["repairs"] = s.get("repairs", [])[-3:]
+    print(json.dumps(st, ensure_ascii=False, indent=1))
+    return 0
+
+
+def gateway_down(s, unit_status):
+    """systemd restarts a crashed gateway by itself (Restart=always); one that stays stopped is reported once."""
+    first = s.setdefault("gateway_down_since", time.time())
+    if time.time() - first >= 15 * 60 and not s.get("gateway_down_told"):
+        notify(f"OpenClaw 网关已经停了 {round((time.time() - first) / 60)} 分钟（{unit_status}），五个 bot 都不会回复。"
+               "请检查：systemctl --user status openclaw-gateway；journalctl --user -u openclaw-gateway -n 50")
+        s["gateway_down_told"] = True
+    c.save(STATE_FILE, s)
+
+
+def cmd_watch(args):
+    if unit_state(MAINT_UNIT) in ("active", "activating") or doctor_running():
+        return 0
+    lock = try_lock()  # a repair in progress holds it
+    if lock is None:
+        return 0
+    lock.close()
+    s = state()
+    unit_status = unit_state(UNIT)
+    if unit_status in ("inactive", "failed"):
+        gateway_down(s, unit_status)
+        return 0
+    if s.pop("gateway_down_since", None) is not None:
+        s.pop("gateway_down_told", None)
+        c.save(STATE_FILE, s)
+    started = gateway_started_at()
+    if started is None or time.time() - started < SETTLE_S:
+        return 0
+    # Agents fall over while a start prepares their databases. Once this start has checked out fine,
+    # recheck hourly instead of every 5 minutes: the health call costs ~2 s CPU on this 2-vCPU server.
+    if s.get("ok_start") == int(started) and time.time() - s.get("ok_at", 0) < 3600:
+        return 0
+    st = check()
+    if not st["down"]:
+        if st["agents"] and not st["preparing"]:
+            s.update(ok_start=int(started), ok_at=time.time())
+            c.save(STATE_FILE, s)
+        return 0
+    now = time.time()
+    recent = [r for r in s.get("repairs", [])
+              if now - datetime.fromisoformat(r["at"]).timestamp() < 86400]
+    too_soon = bool(recent) and now - datetime.fromisoformat(recent[-1]["at"]).timestamp() < MIN_GAP_S
+    names = "、".join(st["down"])
+    if too_soon or len(recent) >= DAY_MAX:
+        if s.get("told_start") != int(started):
+            why = "2 小时内刚自动修过" if too_soon else f"24 小时内已经自动修了 {len(recent)} 次"
+            notify(f"OpenClaw：{names} 不可用（会话打不开，bot 不回复）。{why}，这次不再自动修，需要人工看一下"
+                   f"（可以让 Claude 处理，或在服务器上运行 agent-guard repair）。", avoid=st["down"])
+            s["told_start"] = int(started)
+            c.save(STATE_FILE, s)
+        log(f"down {st['down']}, no automatic repair ({'gap' if too_soon else 'daily cap'})")
+        return 0
+    mins = round(st["uptime_s"] / 60)
+    repair(f"{names} 在网关启动后不可用（启动 {mins} 分钟后检查）")
+    return 0
+
+
+def cmd_after_restart(args):
+    st, ok = wait_agents(limit=args.wait)
+    if ok:
+        print(f"{len(st['agents'])} 个 agent 都可用")
+        return 0
+    if not st["agents"]:
+        print("网关没有回应，没法检查 agent")
+        return 1
+    ok, line = repair(f"周维护重启后 {'、'.join(st['down'])} 不可用", quiet=True)
+    print(line)
+    return 0 if ok else 1
+
+
+def cmd_repair(args):
+    ok, line = repair(args.why or "手动修复")
+    print(line)
+    return 0 if ok else 1
+
+
+def cmd_notify(args):
+    text = sys.stdin.read().strip()
+    if not text:
+        return 0
+    return 0 if notify(text, avoid=[a for a in (args.avoid or "").split(",") if a]) else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("status")
+    p.add_argument("--line", action="store_true", help="one Chinese line instead of JSON")
+    p.set_defaults(fn=cmd_status)
+    sub.add_parser("watch").set_defaults(fn=cmd_watch)
+    p = sub.add_parser("after-restart")
+    p.add_argument("--wait", type=int, default=WAIT_S)
+    p.set_defaults(fn=cmd_after_restart)
+    p = sub.add_parser("repair")
+    p.add_argument("--why")
+    p.set_defaults(fn=cmd_repair)
+    p = sub.add_parser("notify")
+    p.add_argument("--avoid")
+    p.set_defaults(fn=cmd_notify)
+    p = sub.add_parser("_direct")  # internal: runs under `credvault run telegram-bots`
+    p.add_argument("account")
+    p.add_argument("--probe", action="store_true")
+    p.set_defaults(fn=cmd_direct)
+    args = ap.parse_args()
+    sys.exit(args.fn(args) or 0)
+
+
+if __name__ == "__main__":
+    main()

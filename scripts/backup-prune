@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Usage: backup-prune [--dry-run] [--only KIND ...] [--json] [--home DIR] [--now ISO8601]
+
+Prune deploy and repair backups using conservative, ctime-based retention rules.
+"""
+import argparse
+from datetime import datetime
+import fnmatch
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+import time
+
+KINDS = ("agent-db", "deploy-bak", "migration-bak", "repair-dirs", "stage")
+WHOLE_DIR_KINDS = {"agent-db", "repair-dirs", "stage"}
+
+
+def walk_error(error):
+    # An unreadable subtree must never make a backup appear older or smaller.
+    raise error
+
+
+def item_time(path):
+    """Return the newest ctime or valid date in the item's own name."""
+    path = Path(path)
+    info = path.lstat()
+    newest = info.st_ctime
+    if stat.S_ISDIR(info.st_mode):
+        for root, dirs, files in os.walk(path, followlinks=False, onerror=walk_error):
+            for name in dirs + files:
+                newest = max(newest, (Path(root) / name).lstat().st_ctime)
+    for match in re.finditer(r"(20\d{2})(\d{2})(\d{2})", path.name):
+        try:
+            dated = datetime(*(int(part) for part in match.groups())).timestamp()
+        except (ValueError, OverflowError, OSError):
+            continue
+        newest = max(newest, dated)
+    return newest
+
+
+def protected(path, home):
+    rel = path.relative_to(home)
+    if any(part in {".git", "node_modules", "persona-backups"} for part in rel.parts):
+        return True
+    if rel.parts[:2] == (".openclaw", "extensions"):
+        return True
+    if rel.parts[:4] == (".local", "share", "newsdb", "backups"):
+        return True
+    return rel.parent == Path(".openclaw") and rel.name.startswith("openclaw.json")
+
+
+def children(path, home):
+    # Never traverse a symlink in a fixed discovery path, even one pointing inside home.
+    for part in (path, *path.parents):
+        if part == home:
+            break
+        if part.is_symlink() or protected(part, home):
+            return []
+    try:
+        return sorted((p for p in path.iterdir() if not protected(p, home)), key=str)
+    except FileNotFoundError:
+        return []
+
+
+def candidates(home, kinds):
+    found = {}
+
+    def add(path, kind, form="any"):
+        if protected(path, home):
+            return
+        mode = path.lstat().st_mode
+        if (stat.S_ISLNK(mode) or form == "any"
+                or (form == "dir" and stat.S_ISDIR(mode))
+                or (form == "file" and stat.S_ISREG(mode))):
+            found.setdefault(path, kind)
+
+    repair = home / ".openclaw/repair-backups"
+    backup = home / "agent-tmp/backup"
+    for base, prefix in ((repair, "agent-db-"), (backup, "agents-")):
+        if not kinds.intersection({"agent-db", "repair-dirs"}):
+            continue
+        for path in children(base, home):
+            if path.name.startswith(prefix):
+                if "agent-db" in kinds:
+                    add(path, "agent-db", "dir")
+            elif "repair-dirs" in kinds:
+                if base == repair and path.name == "cron-account-sweep":
+                    for entry in children(path, home):
+                        add(entry, "repair-dirs", "file")
+                else:
+                    add(path, "repair-dirs")
+    if "repair-dirs" in kinds:
+        for path in children(home / ".openclaw/changes", home):
+            add(path, "repair-dirs")
+        for base, pattern in ((".openclaw/shared", "backup-before-*"),
+                              ("agent-tmp", "backup-*")):
+            for path in children(home / base, home):
+                if fnmatch.fnmatchcase(path.name, pattern):
+                    add(path, "repair-dirs", "dir")
+    if "stage" in kinds:
+        for path in children(home / "agent-tmp/stage", home):
+            add(path, "stage", "dir")
+    if "deploy-bak" in kinds:
+        stack = [home / ".openclaw"]
+        while stack:
+            base = stack.pop()
+            for path in children(base, home):
+                if base == home / ".openclaw" and path.name in {"agents", "state"}:
+                    continue
+                if path.is_dir() and not path.is_symlink():
+                    stack.append(path)
+                elif ".bak-before-" in path.name:
+                    add(path, "deploy-bak", "file")
+    if kinds.intersection({"deploy-bak", "migration-bak"}):
+        bases = [agent / "agent" for agent in children(home / ".openclaw/agents", home)]
+        bases.append(home / ".openclaw/state")
+        for base in bases:
+            for path in children(base, home):
+                if ("deploy-bak" in kinds and base != home / ".openclaw/state"
+                        and fnmatch.fnmatchcase(path.name, "openclaw-agent.sqlite.bak-*")):
+                    add(path, "deploy-bak", "file")
+                if "migration-bak" in kinds and (
+                    fnmatch.fnmatchcase(path.name, "*.pre-startup-migration-*.bak")
+                    or (base == home / ".openclaw/state"
+                        and fnmatch.fnmatchcase(path.name, "*.doctor-cron-*.bak"))
+                ):
+                    add(path, "migration-bak", "file")
+    # A whole backup can contain matching files; count and remove it only once.
+    return [(path, kind) for path, kind in sorted(found.items(), key=lambda pair: str(pair[0]))
+            if not any(parent in found and found[parent] in WHOLE_DIR_KINDS
+                       and parent.is_dir() and not parent.is_symlink()
+                       for parent in path.parents)]
+
+
+def safety_check(path, home, kind):
+    """Refuse unsafe items before deletion, including unsafe directory contents."""
+    if not path.is_relative_to(home) or not path.resolve().is_relative_to(home):
+        raise ValueError("path resolves outside home")
+    for part in (path, *path.parents):
+        if part == home:
+            break
+        if part.is_symlink():
+            raise ValueError("symlink")
+    whole = path.is_dir() and kind in WHOLE_DIR_KINDS
+
+    def check(entry):
+        if protected(entry, home):
+            raise ValueError("contains protected path")
+        mode = entry.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            raise ValueError("contains symlink")
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            raise ValueError("not a regular file or directory")
+        if stat.S_ISREG(mode) and not whole and (
+            entry.name == "openclaw.json"
+            or entry.name.endswith((".sqlite", ".sqlite-wal", ".sqlite-shm", ".db"))
+        ):
+            raise ValueError("live database or config file")
+
+    check(path)
+    if path.is_dir():
+        for root, dirs, files in os.walk(path, followlinks=False, onerror=walk_error):
+            for name in dirs + files:
+                check(Path(root) / name)
+
+
+def item_bytes(path):
+    if not stat.S_ISDIR(path.lstat().st_mode):
+        return path.lstat().st_size
+    total = 0
+    for root, dirs, files in os.walk(path, followlinks=False, onerror=walk_error):
+        for name in files:
+            total += (Path(root) / name).lstat().st_size
+    return total
+
+
+def human_size(size):
+    for unit in ("B", "K", "M", "G", "T"):
+        if size < 1024 or unit == "T":
+            return f"{size:.0f}{unit}"
+        size /= 1024
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--only", choices=KINDS, nargs="+", action="append")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--home", type=Path, default=Path.home())
+    parser.add_argument("--now", type=datetime.fromisoformat)
+    args = parser.parse_args(argv)
+    home = args.home.resolve()
+    now = args.now.timestamp() if args.now else time.time()
+    kinds = {kind for group in args.only for kind in group} if args.only else set(KINDS)
+    report = {"dry_run": args.dry_run, "deleted": [], "freed_bytes": 0, "kept": 0}
+    timed = []
+    try:
+        items = candidates(home, kinds)
+    except OSError as error:
+        print(f"failed .: {error}", file=sys.stderr)
+        items = []
+    for path, kind in items:
+        try:
+            # Check before walking contents, and again immediately before removal.
+            safety_check(path, home, kind)
+            timed.append((path, kind, item_time(path)))
+        except (OSError, ValueError) as error:
+            verb = "refused" if isinstance(error, ValueError) else "failed"
+            print(f"{verb} {path.relative_to(home)}: {error}", file=sys.stderr)
+            report["kept"] += 1
+    db_order = sorted((entry for entry in timed if entry[1] == "agent-db"),
+                      key=lambda entry: entry[2], reverse=True)
+    ranks = {entry[0]: rank for rank, entry in enumerate(db_order)}
+    for path, kind, timestamp in timed:
+        age = (now - timestamp) / 86400
+        remove = (ranks[path] > 0 and (age > 14 or ranks[path] >= 3)
+                  if kind == "agent-db" else age > 30)
+        if not remove:
+            report["kept"] += 1
+            continue
+        rel = str(path.relative_to(home))
+        try:
+            size = item_bytes(path)
+            safety_check(path, home, kind)
+            if not args.dry_run:
+                if path.is_dir():
+                    shutil.rmtree(path)
+                else:
+                    os.unlink(path)
+        except (OSError, ValueError) as error:
+            verb = "refused" if isinstance(error, ValueError) else "failed"
+            print(f"{verb} {rel}: {error}", file=sys.stderr)
+            report["kept"] += 1
+            continue
+        report["deleted"].append({"path": rel, "kind": kind, "bytes": size,
+                                  "age_days": round(age, 1)})
+        report["freed_bytes"] += size
+        if not args.json:
+            verb = "would delete" if args.dry_run else "deleted"
+            print(f"{verb} {rel} {human_size(size)} {age:.1f}d ({kind})")
+    if args.json:
+        print(json.dumps(report))
+    else:
+        prefix = "backup-prune (dry run): would delete" if args.dry_run else "backup-prune: deleted"
+        verb = "free" if args.dry_run else "freed"
+        print(f"{prefix} {len(report['deleted'])} items, {verb} "
+              f"{report['freed_bytes'] / 1048576:.1f} MB, kept {report['kept']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

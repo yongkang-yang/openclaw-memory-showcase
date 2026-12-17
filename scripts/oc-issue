@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Report OpenClaw problems as GitHub issues in the shared memory repo (OC_ISSUE_REPO).
+
+  oc-issue template                       print the body template to fill in
+  oc-issue find <关键词>                  open OpenClaw issues matching the words
+  oc-issue new --bot <bot> --title "<[区域] 一句话>" --area <area> --severity <high|medium|low>
+               [--source auto|user] --file <填好的正文.md>
+                                          create an issue; if an open issue has the
+                                          same title, add a comment there instead
+  oc-issue comment <编号> --bot <bot> --file <补充.md>
+                                          add a recurrence or new evidence to an issue
+
+Title: "[区域] 一句话说明问题". Body: all seven sections of the template; write
+「未知」 when unknown and mark guesses 「推断」.
+--area     cron script gateway agent plugin browser telegram memory integration node other
+--severity high   = a user-visible function stopped, or data at risk
+           medium = fails repeatedly but there is a workaround
+           low    = minor annoyance
+--source   user when the user asked for the report, else auto (default)
+
+Secrets are masked before anything is sent. At most MAX_NEW_PER_DAY new issues
+per bot per day (comments are not limited). Prints the issue URL on success.
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+REPO = os.environ.get("OC_ISSUE_REPO", "your-name/openclaw-memory")
+TZ = ZoneInfo(os.environ.get("OPENCLAW_TZ", "UTC"))
+SHARED = Path(os.environ.get("OPENCLAW_SHARED", Path.home() / ".openclaw" / "shared"))
+STATE = SHARED / "state" / "oc-issue.json"
+TEMPLATE = SHARED / ".github" / "ISSUE_TEMPLATE" / "openclaw-problem.md"
+BOTS = ("root", "sameen", "harold", "reese", "fusco", "user")
+AREAS = ("cron", "script", "gateway", "agent", "plugin", "browser", "telegram",
+         "memory", "integration", "node", "other")
+SEVERITIES = ("high", "medium", "low")
+SECTIONS = ("概要", "现象", "影响", "触发与复现", "证据", "已经试过", "可能原因")
+MAX_NEW_PER_DAY = 5
+MAX_BODY = 30000
+
+# Same families as bin/memory-commit, plus GitHub OAuth tokens and bearer headers.
+SECRET = re.compile(
+    r"((?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}|gh[oprsu]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AKIA[0-9A-Z]{16}|xox[bp]-[A-Za-z0-9-]{10,}|[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"
+    r"|(?i:bearer)\s+[A-Za-z0-9._~+/=-]{16,}"
+    r"|(?i:(?:api[_-]?key|apikey|token|secret|password|passwd)[\"']?\s*[=:]\s*[\"']?)[^\s\"'&,}]{8,})"
+)
+
+
+def redact(text: str) -> str:
+    return SECRET.sub("[已隐去]", text)
+
+
+def gh(*args: str, input_text: str | None = None) -> str:
+    proc = subprocess.run(["gh", *args], input=input_text, capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0:
+        sys.exit(f"gh 失败：{redact(proc.stderr.strip())[:500]}")
+    return proc.stdout
+
+
+def openclaw_version() -> str:
+    try:
+        out = subprocess.run(["openclaw", "--version"], capture_output=True, text=True, timeout=20).stdout
+        return out.strip().splitlines()[0] if out.strip() else "未知"
+    except (OSError, subprocess.SubprocessError):
+        return "未知"
+
+
+def read_body(path: str) -> str:
+    text = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S).strip()
+    if not text:
+        sys.exit("正文是空的。")
+    return text
+
+
+def check_sections(body: str) -> None:
+    missing = [s for s in SECTIONS if not re.search(rf"^##\s*{re.escape(s)}\s*$", body, re.M)]
+    if missing:
+        sys.exit("正文缺少这些小节（先跑 oc-issue template 照着填）：" + "、".join(missing))
+
+
+def norm_title(title: str) -> str:
+    return re.sub(r"\s+", " ", title).strip().lower()
+
+
+def find_issues(words: str) -> list[dict]:
+    out = gh("issue", "list", "-R", REPO, "--state", "open", "--label", "openclaw",
+             "--search", words, "--limit", "20", "--json", "number,title,url,updatedAt,labels")
+    return json.loads(out or "[]")
+
+
+def today_counts() -> dict:
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    try:
+        state = json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        state = {}
+    day = state.get(today) if isinstance(state, dict) else None
+    return day if isinstance(day, dict) else {}
+
+
+def check_quota(bot: str) -> None:
+    if today_counts().get(bot, 0) >= MAX_NEW_PER_DAY:
+        sys.exit(f"{bot} 今天已经新建了 {MAX_NEW_PER_DAY} 个 issue，先在已有 issue 下补充（oc-issue comment），或告诉用户。")
+
+
+def bump_quota(bot: str) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    with open(STATE.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        day = today_counts()
+        day[bot] = day.get(bot, 0) + 1
+        tmp = STATE.with_suffix(f".tmp{os.getpid()}")
+        tmp.write_text(json.dumps({datetime.now(TZ).strftime("%Y-%m-%d"): day}, ensure_ascii=False))
+        tmp.replace(STATE)
+
+
+def with_footer(body: str, ftr: str) -> str:
+    return body[:MAX_BODY - len(ftr)] + ftr
+
+
+def footer(bot: str, source: str) -> str:
+    now = datetime.now(TZ).strftime("%Y-%m-%d %H:%M %Z")
+    src = "用户要求上报" if source == "user" else "bot 主动上报"
+    return (f"\n\n## 环境\n\n- 上报：{bot}（{src}）\n- 时间：{now}\n"
+            f"- OpenClaw：{openclaw_version()}\n- 主机：{socket.gethostname()}\n")
+
+
+def cmd_template(_args) -> None:
+    text = TEMPLATE.read_text(encoding="utf-8")
+    print(re.sub(r"\A---\r?\n.*?\r?\n---\r?\n?", "", text, count=1, flags=re.S).strip())
+
+
+def cmd_find(args) -> None:
+    rows = find_issues(" ".join(args.words))
+    if not rows:
+        print("没有匹配的未关闭 issue。")
+    for r in rows:
+        print(f"#{r['number']}  {r['title']}  {r['url']}  (更新 {r['updatedAt'][:10]})")
+
+
+def cmd_new(args) -> None:
+    body = redact(read_body(args.file))
+    check_sections(body)
+    title = redact(args.title.strip())
+    if len(title) < 6:
+        sys.exit("标题太短，写成「[区域] 一句话说明问题」。")
+    query = re.sub(r"\s+", " ", title.replace('"', " ")).strip()
+    for r in find_issues(f'"{query}" in:title'):
+        if norm_title(r["title"]) == norm_title(title):
+            note = with_footer(f"**再次出现**（{args.bot}）\n\n{body}", footer(args.bot, args.source))
+            gh("issue", "comment", str(r["number"]), "-R", REPO, "--body-file", "-", input_text=note)
+            print(f"已有同名 issue，已补充到 #{r['number']}：{r['url']}")
+            return
+    check_quota(args.bot)
+    full = with_footer(body, footer(args.bot, args.source))
+    labels = ["openclaw", f"bot:{args.bot}", f"area:{args.area}", f"sev:{args.severity}",
+              f"source:{args.source}"]
+    cmd = ["issue", "create", "-R", REPO, "--title", title, "--body-file", "-"]
+    for label in labels:
+        cmd += ["--label", label]
+    url = gh(*cmd, input_text=full).strip()
+    bump_quota(args.bot)
+    print(url)
+
+
+def cmd_comment(args) -> None:
+    body = redact(read_body(args.file))
+    note = with_footer(f"**补充**（{args.bot}）\n\n{body}", footer(args.bot, "auto"))
+    gh("issue", "comment", str(args.number), "-R", REPO, "--body-file", "-", input_text=note)
+    print(f"已补充到 #{args.number}：https://github.com/{REPO}/issues/{args.number}")
+
+
+def main(argv=None) -> None:
+    p = argparse.ArgumentParser(prog="oc-issue", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("template").set_defaults(func=cmd_template)
+    f = sub.add_parser("find")
+    f.add_argument("words", nargs="+")
+    f.set_defaults(func=cmd_find)
+    n = sub.add_parser("new")
+    n.add_argument("--bot", required=True, choices=BOTS)
+    n.add_argument("--title", required=True)
+    n.add_argument("--area", required=True, choices=AREAS)
+    n.add_argument("--severity", required=True, choices=SEVERITIES)
+    n.add_argument("--source", default="auto", choices=("auto", "user"))
+    n.add_argument("--file", required=True, help="填好的正文（- 表示标准输入）")
+    n.set_defaults(func=cmd_new)
+    c = sub.add_parser("comment")
+    c.add_argument("number", type=int)
+    c.add_argument("--bot", required=True, choices=BOTS)
+    c.add_argument("--file", required=True)
+    c.set_defaults(func=cmd_comment)
+    args = p.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
